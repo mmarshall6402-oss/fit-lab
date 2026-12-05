@@ -4,11 +4,11 @@
 
 **A streetwear fit-builder app — build outfits, get AI-scored cohesion, and generate your best fit.**
 
-[![Deploy Backend](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/deploy.yml/badge.svg)](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/deploy.yml)
-[![Deploy Frontend](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/deploy-frontend.yml/badge.svg)](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/deploy-frontend.yml)
-[![Build deploy artifacts](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/build-artifacts.yml/badge.svg)](https://github.com/mmarshall6402-oss/fitcheck/actions/workflows/build-artifacts.yml)
-[![License](https://img.shields.io/github/license/mmarshall6402-oss/fitcheck?color=black)](#)
-[![Last commit](https://img.shields.io/github/last-commit/mmarshall6402-oss/fitcheck?color=black)](#)
+[![Deploy Backend](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/deploy.yml/badge.svg)](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/deploy.yml)
+[![Deploy Frontend](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/deploy-frontend.yml/badge.svg)](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/deploy-frontend.yml)
+[![Build deploy artifacts](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/build-artifacts.yml/badge.svg)](https://github.com/mmarshall6402-oss/fit-lab/actions/workflows/build-artifacts.yml)
+[![License](https://img.shields.io/github/license/mmarshall6402-oss/fit-lab?color=black)](#)
+[![Last commit](https://img.shields.io/github/last-commit/mmarshall6402-oss/fit-lab?color=black)](#)
 
 </div>
 
@@ -107,7 +107,7 @@ Workflow definitions live in [`.github/workflows/`](.github/workflows/): [`deplo
 ## Repo layout
 
 ```
-fitcheck/
+fit-lab/
 ├── backend/       Spring Boot REST API — catalog, matching, outfit scoring
 ├── frontend/      React + TypeScript UI
 └── fASHION-AI/    Python embedding / tagging service
