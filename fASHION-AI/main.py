@@ -77,15 +77,81 @@ GARMENT_LABEL_GROUPS = {
     "shoes": ["left-shoe", "right-shoe"],
 }
 
-def _segment_pixel_labels(img: Image.Image) -> np.ndarray:
-    """Per-pixel label id for every pixel in img, upsampled back to img's
+# Labels that only exist when a person is in the photo. If none of these
+# show up, the photo is a product shot / flat-lay / hanger photo, which
+# this human-parsing model was never trained on - its garment labels on
+# those are guesses, so they go through _cutout_product_shot instead.
+PERSON_LABELS = ["face", "hair", "left-arm", "right-arm", "left-leg", "right-leg"]
+PERSON_MIN_FRAC = 0.005  # person labels must cover ≥0.5% of the photo to count
+
+# Pixels the model is less sure about than this are dropped from a garment
+# mask. Boundary blur and hands/neck mislabeled as clothing are both
+# low-confidence, so this replaces most of what the old skin filter did
+# without punching holes in tan/beige/brown/pink garments.
+SEG_MIN_CONF = 0.6
+# The skin-tone filter only applies to garment pixels below this
+# confidence - a confidently-labeled khaki jacket keeps its pixels, a
+# hand the model half-thinks is shirt still gets removed.
+SKIN_FILTER_MAX_CONF = 0.85
+# Keep every connected piece of a garment at least this fraction of the
+# biggest piece: both shoes, both pant legs when a hand splits them, both
+# halves of an open jacket - but not a stray shadow off in the background.
+BLOB_KEEP_FRAC = 0.15
+
+def _segment_pixel_labels(img: Image.Image):
+    """(labels, confidence) for every pixel in img, upsampled back to img's
     original resolution (the model itself runs at a fixed internal size -
-    see _SEG_INPUT_SIZE)."""
+    see _SEG_INPUT_SIZE). confidence is the softmax probability of the
+    winning label, used to drop pixels the model is guessing on."""
     inputs = _seg_processor(images=img, return_tensors="pt", size=_SEG_INPUT_SIZE)
     with torch.no_grad():
         logits = _seg_model(**inputs).logits
     upsampled = torch.nn.functional.interpolate(logits, size=img.size[::-1], mode="bilinear", align_corners=False)
-    return upsampled.argmax(dim=1)[0].numpy()
+    conf, labels = upsampled.softmax(dim=1)[0].max(dim=0)
+    return labels.numpy(), conf.numpy()
+
+def _has_person(labels: np.ndarray) -> bool:
+    ids = [_seg_label2id[n] for n in PERSON_LABELS if n in _seg_label2id]
+    return np.isin(labels, ids).mean() >= PERSON_MIN_FRAC
+
+try:  # optional: background removal for photos with no person in them
+    from rembg import remove as _rembg_remove, new_session as _rembg_session
+    _REMBG = _rembg_session("u2net")  # downloads ~170MB on first start, cached under ~/.rembg
+except Exception:  # not installed / model unavailable - product shots stay uncropped like before
+    _REMBG = None
+
+def _cutout_product_shot(img: Image.Image):
+    """Background-removed, tightly cropped cutout of a product shot or
+    flat-lay (no person in frame), in the same white-fill + alpha format
+    _crop_to_labels returns. None if rembg isn't available or finds
+    nothing, so callers fall back to the original photo."""
+    if _REMBG is None:
+        return None
+    alpha = np.array(_rembg_remove(img, session=_REMBG, only_mask=True).convert("L")) > 127
+    # Reject cutouts that are nearly empty, nearly the whole frame, or no
+    # different from what was removed - rembg returns a blob even on a
+    # featureless photo, which would be worse than no crop at all.
+    if not 0.02 <= alpha.mean() <= 0.98:
+        return None
+    rgb = np.array(img.convert("RGB"), dtype=np.float32)
+    if np.linalg.norm(rgb[alpha].mean(0) - rgb[~alpha].mean(0)) < 20:
+        return None
+    return _isolate(img, alpha)
+
+def _isolate(img: Image.Image, mask: np.ndarray, pad_frac: float = 0.02) -> Image.Image:
+    """White-fill everything outside mask, crop tight (with pad_frac
+    padding), and keep mask as the alpha channel. RGB channels match the
+    old white-fill crops exactly, so CLIP embeddings and the trained fit
+    model see the same thing as before (convert("RGB") drops the alpha);
+    color_palette reads the alpha so white garments aren't mistaken for
+    background."""
+    ys, xs = np.where(mask)
+    h, w = mask.shape
+    pad_y, pad_x = int((ys.max() - ys.min()) * pad_frac), int((xs.max() - xs.min()) * pad_frac)
+    box = (max(0, xs.min() - pad_x), max(0, ys.min() - pad_y), min(w, xs.max() + pad_x + 1), min(h, ys.max() + pad_y + 1))
+    rgb = np.array(img.convert("RGB")).copy()
+    rgb[~mask] = 255
+    return Image.fromarray(np.dstack([rgb, mask.astype(np.uint8) * 255]), "RGBA").crop(box)
 
 def _skin_mask(img: Image.Image) -> np.ndarray:
     """Rough YCbCr skin-tone detector, used as a safety net for where the
@@ -104,72 +170,52 @@ def _skin_mask(img: Image.Image) -> np.ndarray:
     y, cb, cr = arr[..., 0], arr[..., 1], arr[..., 2]
     return (y > 40) & (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173)
 
-def _crop_to_labels(img: Image.Image, pixel_labels: np.ndarray, label_names: list, pad_frac: float = 0.02, erode_px: int = 4):
-    """Isolates every pixel matching any of label_names and crops tight to
-    it, or None if that garment wasn't found in this photo at all.
+def _crop_to_labels(img: Image.Image, seg, label_names: list, pad_frac: float = 0.02):
+    """Isolates the garment matching label_names and crops tight to it,
+    or None if it wasn't found. seg is (labels, confidence) from
+    _segment_pixel_labels. Returns RGBA: white outside the garment, alpha
+    = garment mask (see _isolate).
 
-    Four things keep this from leaking anything but the garment itself:
-    1. A skin-tone filter (_skin_mask) drops pixels the model itself
-       mislabeled as garment - hands folded over the stomach or bare neck
-       at an open collar sometimes get predicted as "upper-clothes"
-       outright, which no amount of cleaning up the mask's boundary can
-       fix, since it's a labeling error, not a boundary problem.
-    2. Stray misclassified pixels (a normal segmentation-model artifact -
-       e.g. a shadow far from the body briefly reads as "pants") get
-       dropped by keeping only the single largest connected blob of the
-       mask, instead of every matching pixel anywhere in the photo. A
-       handful of stray pixels off in the background would otherwise blow
-       the bounding box out to include everything between them and the
-       real garment.
-    3. The mask is eroded inward a couple pixels before anything else
-       happens - the model's prediction is upsampled from a much lower
-       internal resolution, so the outermost ring of "garment" pixels is
-       the blurriest and most likely to actually be skin, jewelry (a
-       chain has no label of its own, so it gets absorbed into whichever
-       real class is nearest), or background bleeding through at the
-       boundary.
-    4. Whatever's left outside the (skin-filtered, eroded, largest-blob)
-       mask - other garments, skin, walls, chains, anything - gets
-       painted a neutral white, and padding around the crop is kept
-       minimal, so the result is zoomed in tight on the garment itself
-       rather than a loose box that happens to contain it."""
+    1. Low-confidence pixels are dropped (SEG_MIN_CONF) - blurry
+       boundaries and skin the model half-mislabels as clothing.
+    2. The skin-tone filter only runs on pixels below
+       SKIN_FILTER_MAX_CONF, so tan/beige/brown garments keep their
+       confidently-labeled pixels instead of getting holes.
+    3. Every connected piece ≥ BLOB_KEEP_FRAC of the largest is kept -
+       the old largest-blob-only rule threw away one shoe every time,
+       and a pant leg whenever a hand split the pants.
+    4. A morphological opening scaled to image size removes thin
+       slivers and edge noise (a fixed 4px did nothing on a 4000px phone
+       photo and ate small images)."""
+    labels, conf = seg
     ids = [_seg_label2id[n] for n in label_names if n in _seg_label2id]
-    mask = np.isin(pixel_labels, ids)
+    mask = np.isin(labels, ids) & (conf >= SEG_MIN_CONF)
     if not mask.any():
         return None
 
-    skin_free = mask & ~_skin_mask(img)
-    if skin_free.any():  # don't wipe out a garment that's genuinely skin-toned entirely
+    skin_free = mask & ~(_skin_mask(img) & (conf < SKIN_FILTER_MAX_CONF))
+    if skin_free.any():
         mask = skin_free
+
+    k = max(1, round(min(mask.shape) / 400))
+    opened = ndimage.binary_opening(mask, iterations=k)
+    if opened.any():  # don't erase a thin/small garment entirely
+        mask = opened
 
     labeled, num_blobs = ndimage.label(mask)
     if num_blobs > 1:
         sizes = ndimage.sum(mask, labeled, range(1, num_blobs + 1))
-        mask = labeled == (int(np.argmax(sizes)) + 1)
+        mask = np.isin(labeled, np.flatnonzero(sizes >= sizes.max() * BLOB_KEEP_FRAC) + 1)
 
-    if erode_px > 0:
-        eroded = ndimage.binary_erosion(mask, iterations=erode_px)
-        if eroded.any():  # don't erode away a thin/small garment (e.g. a belt) entirely
-            mask = eroded
-
-    ys, xs = np.where(mask)
-    y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
-    h, w = pixel_labels.shape
-    pad_y, pad_x = int((y1 - y0) * pad_frac), int((x1 - x0) * pad_frac)
-    y0, y1 = max(0, y0 - pad_y), min(h - 1, y1 + pad_y)
-    x0, x1 = max(0, x0 - pad_x), min(w - 1, x1 + pad_x)
-
-    isolated = np.array(img).copy()
-    isolated[~mask] = 255  # neutral fill outside this garment's own pixels
-    return Image.fromarray(isolated).crop((int(x0), int(y0), int(x1) + 1, int(y1) + 1))
+    return _isolate(img, mask, pad_frac)
 
 def detect_garments(img: Image.Image) -> dict:
     """Returns {"top": PIL.Image|None, "pants": PIL.Image|None, "shoes":
     PIL.Image|None} - a cropped photo of each garment this model actually
     found in img, or None for anything it didn't (out of frame, occluded,
     not present)."""
-    pixel_labels = _segment_pixel_labels(img)
-    return {slot: _crop_to_labels(img, pixel_labels, names) for slot, names in GARMENT_LABEL_GROUPS.items()}
+    seg = _segment_pixel_labels(img)
+    return {slot: _crop_to_labels(img, seg, names) for slot, names in GARMENT_LABEL_GROUPS.items()}
 
 def crop_to_garment(img: Image.Image, category: str) -> Image.Image:
     """Crops img down to just the `category` garment region (e.g. isolates
@@ -183,8 +229,11 @@ def crop_to_garment(img: Image.Image, category: str) -> Image.Image:
     label_names = GARMENT_LABEL_GROUPS.get(category.lower())
     if not label_names:
         return img
-    pixel_labels = _segment_pixel_labels(img)
-    crop = _crop_to_labels(img, pixel_labels, label_names)
+    seg = _segment_pixel_labels(img)
+    if not _has_person(seg[0]):  # product shot / flat-lay: remove background instead
+        crop = _cutout_product_shot(img)
+    else:
+        crop = _crop_to_labels(img, seg, label_names)
     return crop if crop is not None else img
 
 COLOR_PALETTE_SIZE = 3  # dominant colors kept per garment
@@ -201,13 +250,16 @@ def color_palette(img: Image.Image, k: int = COLOR_PALETTE_SIZE) -> list:
     of the garment each color actually covers, instead of collapsing it
     to one blended color no real color in the photo may even resemble.
 
-    _crop_to_labels fills every non-garment pixel with exact pure white
-    (255,255,255); real photographed pixels - even on a genuinely white
-    garment - essentially never land there, so a simple equality check
-    reliably tells "real garment pixel" from "background fill" without
-    needing the original segmentation mask passed in here."""
-    arr = np.array(img).reshape(-1, 3).astype(np.float32)
-    real_pixels = arr[~np.all(arr >= 254, axis=1)]
+    Fresh crops are RGBA with the garment mask as alpha, so white garments
+    are read correctly. Plain RGB images (stored bank JPEGs, uncropped
+    photos) fall back to treating near-pure-white as background fill."""
+    if img.mode == "RGBA":  # garment crop: alpha is the exact garment mask
+        rgba = np.array(img).reshape(-1, 4)
+        arr = rgba[:, :3].astype(np.float32)
+        real_pixels = arr[rgba[:, 3] > 0]
+    else:  # stored bank JPEG or uncropped photo: white fill marks background
+        arr = np.array(img.convert("RGB")).reshape(-1, 3).astype(np.float32)
+        real_pixels = arr[~np.all(arr >= 254, axis=1)]
     if len(real_pixels) == 0:
         real_pixels = arr  # fully white garment, or an uncropped photo
 
@@ -346,7 +398,7 @@ def _encode_and_shrink_for_bank(img: Image.Image):
     dozens of items, that repeated re-encoding was the entire cost of the
     endpoint. img should already be cropped to the relevant garment (see
     crop_to_garment) - this step only handles storage sizing + encoding."""
-    img = img.copy()
+    img = img.convert("RGB")  # RGBA crops: white fill stays, alpha dropped for JPEG/CLIP
     img.thumbnail((BANK_MAX_DIMENSION, BANK_MAX_DIMENSION))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
@@ -656,7 +708,7 @@ def get_items_embeddings_for_matching(items: List[ClothingItem], garment_slot: s
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to decode image for item {item.id}: {str(e)}")
             image_indices.append(idx)
-            images.append(img)
+            images.append(img.convert("RGB"))
             palettes[idx] = color_palette(img)
         elif item and item.description:
             text_indices.append(idx)
@@ -855,7 +907,7 @@ async def generate_outfit_from_top(inventory_json: str = Form(...), file: Upload
 
         top_image = open_image(await file.read())
         top_image = crop_to_garment(top_image, "top")
-        top_embedding = model.encode(top_image)
+        top_embedding = model.encode(top_image.convert("RGB"))
         top_palette = color_palette(top_image)
 
         # Load your separate custom trained brains if they exist
