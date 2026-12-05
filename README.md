@@ -107,7 +107,7 @@ Workflow definitions live in [`.github/workflows/`](.github/workflows/): [`deplo
 ## Repo layout
 
 ```
-fitcheck/
+fit-lab/
 ├── backend/       Spring Boot REST API — catalog, matching, outfit scoring
 ├── frontend/      React + TypeScript UI
 └── fASHION-AI/    Python embedding / tagging service
